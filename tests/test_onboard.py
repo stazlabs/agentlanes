@@ -159,6 +159,50 @@ class InitTest(InitBase):
             self.assertEqual(fh.read(), onboard.CURSOR_RULE)
 
 
+class AntigravityInitTest(InitBase):
+    def test_init_writes_hooks_json_once_and_keeps_other_hooks(self):
+        os.makedirs(os.path.join(self.proj, '.agents'))
+        with open(os.path.join(self.proj, '.agents', 'hooks.json'), 'w') as fh:
+            json.dump({'lint': {'PostToolUse': [{'matcher': 'run_command', 'hooks': [{'command': './lint.sh'}]}]}}, fh)
+        r = self.init('--antigravity', '--gemini-md')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('agy mcp add agentlanes -- ', r.stdout)
+        cfg = json.loads(self.read('.agents', 'hooks.json'))
+        self.assertEqual(cfg['lint']['PostToolUse'][0]['hooks'][0]['command'], './lint.sh')
+        for event in ('PreToolUse', 'PostToolUse'):
+            group = cfg['agentlanes'][event][0]
+            self.assertEqual(group['matcher'], 'edit_file|write_file')
+            self.assertTrue(group['hooks'][0]['command'].endswith(' hook antigravity'))
+        self.assertIn('agentlanes:begin', self.read('GEMINI.md'))
+        before = self.read('.agents', 'hooks.json')
+        backups = [f for f in os.listdir(os.path.join(self.proj, '.agents')) if '-backup-' in f]
+        self.assertEqual(len(backups), 1)
+        r = self.init('--antigravity', '--gemini-md')
+        self.assertIn('already in', r.stdout)
+        self.assertEqual(self.read('.agents', 'hooks.json'), before)
+        self.assertEqual(self.read('GEMINI.md').count('agentlanes:begin'), 1)
+
+    def test_strict_command_denies_when_tool_missing_and_doctor_runs_the_hook(self):
+        self.init('--antigravity', '--strict')
+        cmd = json.loads(self.read('.agents', 'hooks.json'))['agentlanes']['PreToolUse'][0]['hooks'][0]['command']
+        r = subprocess.run(cmd, shell=True, input='{}', capture_output=True, text=True, timeout=30,
+                           env=dict(self.env, PATH='/usr/bin:/bin'), cwd=os.path.join(self.proj, '.agents'))
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(json.loads(r.stdout)['decision'], 'deny')
+        self.assertIn('not installed', json.loads(r.stdout)['reason'])
+        r = subprocess.run(CLI + ['doctor'], cwd=self.proj, capture_output=True, text=True, env=self.env, timeout=120)
+        self.assertIn('Antigravity hook in', r.stdout)
+        self.assertIn('runs (strict)', r.stdout)
+
+    def test_broken_hooks_json_is_left_untouched(self):
+        os.makedirs(os.path.join(self.proj, '.agents'))
+        with open(os.path.join(self.proj, '.agents', 'hooks.json'), 'w') as fh:
+            fh.write('{oops')
+        r = self.init('--antigravity')
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(self.read('.agents', 'hooks.json'), '{oops')
+
+
 class DoctorTest(InitBase):
     def doctor(self, env=None):
         return subprocess.run(CLI + ['doctor'], cwd=self.proj, capture_output=True, text=True, env=env or self.env,
@@ -244,6 +288,70 @@ class StrictAndAdaptersTest(Base):
         r = self.hook('cursor', {'tool_name': 'Write', 'tool_input': {'file_path': f + '.free'}},
                       AGENTLANES_AGENT='me')
         self.assertEqual(json.loads(r.stdout), {'permission': 'allow'})
+
+    def agy(self, name, args, event='PreToolUse', **env):
+        payload = {'hookEventName': event, 'cwd': self.tmp, 'conversationId': 'c-1', 'stepIdx': 3,
+                   'workspacePaths': [self.tmp], 'toolCall': {'id': 't1', 'name': name, 'args': args}}
+        return json.loads(self.hook('antigravity', payload, **dict({'AGENTLANES_AGENT': 'me'}, **env)).stdout)
+
+    def test_antigravity_denies_claimed_file_and_always_answers(self):
+        f = os.path.join(self.tmp, 'app.py')
+        self.claim_as_other(f)
+        out = self.agy('edit_file', {'Path': f, 'Target': 'a', 'Replacement': 'b'})
+        self.assertEqual(out['decision'], 'deny')
+        self.assertIn('claimed by other', out['reason'])
+        self.assertEqual(sorted(out), ['decision', 'reason'])      # agy parses the answer strictly: no other keys
+        out = self.agy('write_file', {'Path': f, 'Content': 'x\n', 'Overwrite': True})
+        self.assertEqual(out['decision'], 'deny')
+        self.assertEqual(self.agy('write_file', {'Path': f + '.free', 'Content': 'x\n'}), {})
+        self.assertEqual(self.agy('edit_file', {'Path': 'rel.py', 'Target': 'a', 'Replacement': 'b'}), {})
+        # reading a claimed file and running a command are not edits
+        self.assertEqual(self.agy('read_file', {'Path': f}), {})
+        self.assertEqual(self.agy('run_command', {'CommandLine': 'ls'}), {})
+        self.assertEqual(self.agy('edit_file', {'Path': f + '.free', 'Target': 'a', 'Replacement': 'b'},
+                                  event='PostToolUse'), {})
+        r = self.hook('agy', {'hookEventName': 'PreToolUse', 'toolCall': {'name': 'edit_file', 'args': {'Path': f}}},
+                      AGENTLANES_AGENT='me')
+        self.assertEqual(json.loads(r.stdout)['decision'], 'deny')   # `agy` is an alias of `antigravity`
+
+    def test_antigravity_holder_may_edit_its_own_claim(self):
+        f = os.path.join(self.tmp, 'app.py')
+        self.claim_as_other(f)
+        self.assertEqual(self.agy('edit_file', {'Path': f, 'Target': 'a', 'Replacement': 'b'},
+                                  AGENTLANES_AGENT='other'), {})
+
+    def test_antigravity_fail_open_and_strict(self):
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, 'claims.json'), 'w') as fh:
+            fh.write('{corrupt')
+        args = {'Path': os.path.join(self.tmp, 'x.py'), 'Target': 'a', 'Replacement': 'b'}
+        self.assertEqual(self.agy('edit_file', args), {})
+        out = self.agy('edit_file', args, AGENTLANES_STRICT='1')
+        self.assertEqual(out['decision'], 'deny')
+        self.assertIn('strict mode', out['reason'])
+        self.assertEqual(json.loads(self.hook('antigravity', 'not json').stdout), {})
+        self.assertEqual(json.loads(self.hook('antigravity', 'not json', AGENTLANES_STRICT='1').stdout)['decision'],
+                         'deny')
+
+    def test_antigravity_region_claims_are_checked_line_by_line(self):
+        f = os.path.join(self.tmp, 'calc.py')
+        with open(f, 'w') as fh:
+            fh.write('def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n')
+        self.claim_as_other(f + '::add')
+        out = self.agy('edit_file', {'Path': f, 'Target': 'return a + b', 'Replacement': 'return b + a'})
+        self.assertEqual(out['decision'], 'deny')
+        self.assertIn('calc.py::add', out['reason'])
+        edit = {'Path': f, 'Target': 'return a - b', 'Replacement': 'return a - b  # sub'}
+        self.assertEqual(self.agy('edit_file', edit), {})                    # lines nobody claimed are free
+        with open(f) as fh:
+            new = fh.read().replace(edit['Target'], edit['Replacement'])
+        with open(f, 'w') as fh:
+            fh.write(new)
+        self.assertEqual(self.agy('edit_file', edit, event='PostToolUse'), {})
+        whole = self.agy('write_file', {'Path': f, 'Content': new.replace('a + b', 'b + a'), 'Overwrite': True})
+        self.assertEqual(whole['decision'], 'deny')                          # a rewrite that changes their lines
+        self.assertEqual(self.agy('write_file', {'Path': f, 'Content': new + '\n\ndef mul(a, b):\n    return a * b\n',
+                                                 'Overwrite': True}), {})
 
     def test_unknown_adapter_is_usage_error(self):
         self.assertEqual(self.ak('hook', 'nope', inp='{}').returncode, 2)

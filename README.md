@@ -48,7 +48,8 @@ Either way, the agents must see `agentlanes` on their `PATH`; `agentlanes doctor
 `init` is safe to run again. It creates `.agentlanes/` (this project's state, git-ignored by a `.gitignore` inside it),
 merges a `PreToolUse` hook into `.claude/settings.json` without touching your other settings or hooks (the previous file
 is kept as `settings.json.agentlanes-backup-<time>`), and appends the agent instructions to `AGENTS.md` once, between
-`<!-- agentlanes:begin/end -->` markers. Other targets: `--claude-md`, `--cursor` (`.cursor/rules/agentlanes.mdc`),
+`<!-- agentlanes:begin/end -->` markers. Other targets: `--claude-md`, `--gemini-md`, `--cursor`
+(`.cursor/rules/agentlanes.mdc`), `--antigravity` (merges the hook into `.agents/hooks.json` for the Antigravity CLI),
 `--strict` (see [Fail-open or fail-closed](#fail-open-or-fail-closed)).
 
 From then on your agents (and you) work like this:
@@ -328,6 +329,7 @@ its lease was reaped at once; B then claimed, edited on top of A's change and re
 | Claude Code | **Hook** (`PreToolUse` on Edit/Write/MultiEdit/NotebookEdit). Tested with a real session. | `agentlanes init --claude-code` |
 | Codex | **Hook** (`PreToolUse` on `apply_patch`; file paths are read from the patch). Written to the Codex hooks documentation and unit-tested with sample payloads; not yet run in a real Codex session. | [examples/codex/config.toml](https://github.com/stazlabs/agentlanes/blob/main/examples/codex/config.toml) + `init --agents-md` |
 | Cursor | **Hook, experimental** (`preToolUse` with matcher `Write`). Cursor documents the event and the `permission: allow/deny` answer, but not the field that carries the file path, so the adapter looks for `file_path`, `path` or `target_file`. Not yet run in real Cursor. | [examples/cursor/hooks.json](https://github.com/stazlabs/agentlanes/blob/main/examples/cursor/hooks.json) + `init --cursor` |
+| Antigravity CLI (`agy`) | **Hook** (`PreToolUse` and `PostToolUse` on `edit_file` and `write_file`, checked line by line like Claude Code). Tested with a real session of agy 1.6.0 in print mode (`agy -p`): an edit of a file claimed by another agent was refused, an edit of another agent's region was refused while the rest of the file stayed editable, and both went through after the release. The tool names and argument fields come from those real payloads, not from the Antigravity documentation, so other editing tools of agy (if any) are not covered. | `agentlanes init --antigravity --gemini-md`, then once per user `agy mcp add agentlanes -- agentlanes mcp` |
 | Aider, other shell agents | **Instruction-only.** No pre-edit hook to attach to. | `init --agents-md`, then e.g. `aider --read AGENTS.md` |
 
 Instruction-only means the agent is told to claim before editing and usually does, but nothing stops it if it does not.

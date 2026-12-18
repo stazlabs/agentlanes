@@ -26,7 +26,7 @@ USAGE = """{n} {v} -- coordination for several coding agents on one machine
   {n} jobs add TITLE [--prio N] | list [--all] | take [ID] | done ID [--result T] | drop ID [--why T]
   {n} agents [--all] [--json]           running coding-agent processes
   {n} status                            one screen: agents, claims, slots, jobs, recent events
-  {n} init [--claude-code [--strict]] [--mcp] [--agents-md] [--claude-md] [--cursor]
+  {n} init [--claude-code] [--antigravity] [--strict] [--mcp] [--agents-md] [--claude-md] [--gemini-md] [--cursor]
                                         set this project up (idempotent; merges, never overwrites)
   {n} run [--claim NAME | --write PATH]... [--allow-tmp] [--allow-common] [--no-net] [--allow-port N] -- CMD...
                                         Linux: start CMD with writes confined to its lanes by the kernel (Landlock)
@@ -34,7 +34,7 @@ USAGE = """{n} {v} -- coordination for several coding agents on one machine
   {n} board [--port 8765]               read-only live web page (127.0.0.1)
   {n} mcp                               MCP server on stdio (claude mcp add agentlanes -- agentlanes mcp)
   {n} doctor                            check PATH, state dir, flock, hooks, Landlock; prints fixes
-  {n} hook claude-code|codex|cursor     PreToolUse hook for that agent (see examples/)
+  {n} hook claude-code|codex|cursor|antigravity   PreToolUse hook for that agent (see examples/)
 
 State: {state}   (override: --state-dir or ${e}_STATE_DIR)
 """
@@ -386,13 +386,17 @@ def main(argv=None):
         from . import onboard
         a = argparse.ArgumentParser(prog='%s init' % NAME, description='Set up the current directory (idempotent).')
         a.add_argument('--claude-code', action='store_true', help='merge the PreToolUse hook into .claude/settings.json')
+        a.add_argument('--antigravity', action='store_true',
+                       help='merge the PreToolUse/PostToolUse hook into .agents/hooks.json (Antigravity CLI, agy)')
         a.add_argument('--strict', action='store_true', help='hook denies edits when %s is missing or broken' % NAME)
         a.add_argument('--mcp', action='store_true', help='register the MCP server in .mcp.json (project scope)')
         a.add_argument('--agents-md', action='store_true', help='append agent instructions to AGENTS.md')
         a.add_argument('--claude-md', action='store_true', help='append agent instructions to CLAUDE.md')
+        a.add_argument('--gemini-md', action='store_true', help='append agent instructions to GEMINI.md')
         a.add_argument('--cursor', action='store_true', help='write .cursor/rules/%s.mdc' % NAME)
         o = a.parse_args(argv[1:])
-        return onboard.init(None, o.claude_code, o.agents_md, o.claude_md, o.cursor, o.strict, mcp=o.mcp)
+        return onboard.init(None, o.claude_code, o.agents_md, o.claude_md, o.cursor, o.strict, mcp=o.mcp,
+                            antigravity=o.antigravity, gemini_md=o.gemini_md)
     if argv[0] == 'doctor':
         from . import onboard
         return onboard.doctor()

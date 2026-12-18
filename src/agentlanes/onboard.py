@@ -64,11 +64,16 @@ def self_command():
     return '%s -m %s' % (shlex.quote(sys.executable), NAME)
 
 
-def hook_command(strict=False, cmd=None):
+def hook_command(strict=False, cmd=None, kind='claude-code'):
     cmd = cmd or self_command()
     if not strict:
-        return '%s hook claude-code' % cmd
+        return '%s hook %s' % (cmd, kind)
     first = shlex.split(cmd)[0]
+    if kind == 'antigravity':
+        # Antigravity blocks a tool call only on exit 0 with decision=deny; any failing hook is ignored (fail-open).
+        return ('command -v %s >/dev/null 2>&1 || { echo \'{"decision": "deny", "reason": "%s is not installed or not '
+                'on PATH; edits are blocked (strict mode). Install it or remove the hook."}\'; exit 0; }; '
+                '%s_STRICT=1 %s hook antigravity' % (shlex.quote(first), NAME, ENV, cmd))
     # Exit 2 makes Claude Code block the tool call and show stderr to the model, even when the tool is missing.
     return ('command -v %s >/dev/null 2>&1 || { echo "%s is not installed or not on PATH; edits are blocked '
             '(strict mode). Install it or remove the hook." >&2; exit 2; }; %s_STRICT=1 %s hook claude-code'
@@ -153,6 +158,103 @@ def wire_claude_code(root, strict=False, out=print, command=None):
     return 0
 
 
+ANTIGRAVITY_MATCHER = 'edit_file|write_file'
+
+
+def _is_our_antigravity_hook(h):
+    return isinstance(h, dict) and ' hook antigravity' in str(h.get('command', '')) and NAME in str(h.get('command'))
+
+
+def merge_antigravity(cfg, command):
+    """Put our named hook (PreToolUse + PostToolUse, same command) into an Antigravity hooks.json dict in place;
+    hooks under other names are left alone. Returns 'added', 'updated' or 'present'."""
+    want = {event: [{'matcher': ANTIGRAVITY_MATCHER,
+                     'hooks': [{'type': 'command', 'command': command, 'timeout': timeout}]}]
+            for event, timeout in (('PreToolUse', PRE_TIMEOUT), ('PostToolUse', 10))}
+    old = cfg.get(NAME)
+    if old is not None and not isinstance(old, dict):
+        raise ValueError('"%s" in hooks.json is not an object' % NAME)
+    if old is None:
+        cfg[NAME] = want
+        return 'added'
+    if all(old.get(k) == v for k, v in want.items()):
+        return 'present'
+    old.update(want)          # keeps e.g. "enabled": false if the user switched our hook off
+    return 'updated'
+
+
+def wire_antigravity(root, strict=False, out=print, command=None):
+    """Merge the hook into ROOT/.agents/hooks.json (Antigravity CLI, `agy`); back the old file up first.
+    Antigravity runs hook commands in the directory of hooks.json; the state directory is found by walking up from
+    there, so the project's .agentlanes/ is used. Returns exit code."""
+    d = os.path.join(root, '.agents')
+    p = os.path.join(d, 'hooks.json')
+    cfg, original = {}, None
+    if os.path.exists(p):
+        with open(p, encoding='utf-8') as fh:
+            original = fh.read()
+        try:
+            cfg = json.loads(original) if original.strip() else {}
+        except ValueError as e:
+            out('error: %s is not valid JSON (%s); left untouched. Fix it and run init again.' % (p, e))
+            return 1
+        if not isinstance(cfg, dict):
+            out('error: %s is not a JSON object; left untouched.' % p)
+            return 1
+    try:
+        what = merge_antigravity(cfg, hook_command(strict, command, 'antigravity'))
+    except ValueError as e:
+        out('error: %s: %s; left untouched.' % (p, e))
+        return 1
+    if what == 'present':
+        out('ok    Antigravity hook already in %s' % p)
+    else:
+        os.makedirs(d, exist_ok=True)
+        if original is not None:
+            bak = '%s.%s-backup-%s' % (p, NAME, time.strftime('%Y%m%d-%H%M%S'))
+            _write(bak, original)
+            out('      backup of the previous file: %s' % bak)
+        _write(p, json.dumps(cfg, indent=2, ensure_ascii=False) + '\n')
+        out('%s Antigravity hook in %s%s' % ('added ' if what == 'added' else 'update', p,
+                                              ' (strict)' if strict else ''))
+    # Antigravity has no project-scope MCP file (only ~/.gemini/config/mcp_config.json and plugins), and init never
+    # writes outside the project, so the MCP server is one command for the user to run.
+    argv = shlex.split(command or self_command()) + ['mcp']
+    out('next: MCP tools for Antigravity are per user, not per project: `agy mcp add %s -- %s`'
+        % (NAME, ' '.join(shlex.quote(a) for a in argv)))
+    return 0
+
+
+def find_antigravity_hooks(root):
+    """[(hooks_file, command)] for our PreToolUse hook in ROOT/.agents/hooks.json."""
+    p = os.path.join(root, '.agents', 'hooks.json')
+    cfg = core.load_json(p, None)
+    spec = cfg.get(NAME) if isinstance(cfg, dict) else None
+    found = []
+    for group in (spec.get('PreToolUse') or []) if isinstance(spec, dict) and spec.get('enabled', True) else []:
+        for h in (group.get('hooks') or []) if isinstance(group, dict) else []:
+            if _is_our_antigravity_hook(h):
+                found.append((p, h['command']))
+    return found
+
+
+def _antigravity_hook_runs(command, root):
+    """Feed the hook a harmless edit_file on an unclaimed path, run from .agents/ as Antigravity does: it must
+    answer {}."""
+    probe = json.dumps({'hookEventName': 'PreToolUse', 'cwd': root, 'toolCall': {'name': 'edit_file', 'args': {
+        'Path': os.path.join(core.state_dir(), '.doctor-probe'), 'Target': 'a', 'Replacement': 'b'}}})
+    try:
+        r = subprocess.run(command, shell=True, input=probe, capture_output=True, text=True, timeout=20,
+                           cwd=os.path.join(root, '.agents'))
+    except Exception as e:
+        return False, str(e)
+    if r.returncode != 0:
+        return False, 'exit %d: %s' % (r.returncode, (r.stderr or r.stdout).strip()[:200])
+    if r.stdout.strip() != '{}':
+        return False, 'expected {} for an unclaimed path, got: %s' % r.stdout.strip()[:200]
+    return True, ''
+
+
 def wire_mcp(root, out=print, command=None):
     """Register our MCP server in ROOT/.mcp.json (Claude Code project scope; Cursor reads the same shape from
     .cursor/mcp.json). Merges, never drops other servers; backs the old file up. Returns exit code."""
@@ -205,7 +307,7 @@ def append_snippet(p, body=SNIPPET, out=print):
 
 
 def init(root=None, claude_code=False, agents_md=False, claude_md=False, cursor=False, strict=False, out=print,
-         mcp=False):
+         mcp=False, antigravity=False, gemini_md=False):
     root = os.path.abspath(root or os.getcwd())
     d = os.path.join(root, PROJECT_MARKER)
     os.makedirs(d, exist_ok=True)
@@ -216,12 +318,16 @@ def init(root=None, claude_code=False, agents_md=False, claude_md=False, cursor=
     rc = 0
     if claude_code:
         rc |= wire_claude_code(root, strict, out)
+    if antigravity:
+        rc |= wire_antigravity(root, strict, out)
     if mcp:
         rc |= wire_mcp(root, out)
     if agents_md:
         rc |= append_snippet(os.path.join(root, 'AGENTS.md'), out=out)
     if claude_md:
         rc |= append_snippet(os.path.join(root, 'CLAUDE.md'), out=out)
+    if gemini_md:
+        rc |= append_snippet(os.path.join(root, 'GEMINI.md'), out=out)
     if cursor:
         p = os.path.join(root, '.cursor', 'rules', NAME + '.mdc')
         if os.path.exists(p):
@@ -230,7 +336,7 @@ def init(root=None, claude_code=False, agents_md=False, claude_md=False, cursor=
             os.makedirs(os.path.dirname(p), exist_ok=True)
             _write(p, CURSOR_RULE)
             out('added Cursor rule %s' % p)
-    if not (claude_code or agents_md or claude_md or cursor or mcp):
+    if not (claude_code or agents_md or claude_md or cursor or mcp or antigravity or gemini_md):
         out('next: `%s init --claude-code --mcp --agents-md` wires the Claude Code hook, MCP tools and agent instructions' % NAME)
     if not shutil.which(NAME):
         out('warn  `%s` is not on PATH; the hook uses the full path, but agents following AGENTS.md call `%s` by name.' % (NAME, NAME))
@@ -456,6 +562,13 @@ def doctor(out=print):
     # hook
     root = _project_root()
     hooks = find_hooks(root)
+    for p, cmd in find_antigravity_hooks(root):
+        ok, why = _antigravity_hook_runs(cmd, root)
+        if ok:
+            rep('ok', 'Antigravity hook in %s runs%s' % (p, ' (strict)' if '_STRICT=1' in cmd else ' (fail-open)'))
+        else:
+            rep('FAIL', 'Antigravity hook in %s does not run: %s' % (p, why),
+                'make sure `%s` is on PATH for agy, or rerun `%s init --antigravity`' % (NAME, NAME))
     if not hooks:
         rep('warn', 'no Claude Code hook found in %s' % ', '.join(_hook_files(root)),
             '`%s init --claude-code` (only needed if you use Claude Code)' % NAME)
