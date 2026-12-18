@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 (2026-12-18)
+
+- New hook adapter for the Antigravity CLI: `agentlanes hook antigravity` (alias `agy`), `PreToolUse` and `PostToolUse`
+  on its `edit_file` and `write_file` tools. Whole-file and region claims are checked line by line, as for Claude Code.
+- `init --antigravity` merges the hook into `.agents/hooks.json` (other hooks are kept, the previous file is backed up;
+  with `--strict` the hook denies when `agentlanes` is missing) and prints the `agy mcp add` command for the MCP tools,
+  which Antigravity keeps per user. `init --gemini-md` appends the agent instructions to `GEMINI.md`.
+- `doctor` runs the Antigravity hook if the project has one. `agy` is recognised as an agent process (`--pid self`,
+  `agents`).
+
 ## 0.4.2 (2026-12-07)
 
 - The Claude Code marketplace is now named `stazlabs`: install with `/plugin install agentlanes@stazlabs`. If you added the old marketplace, remove it and add `stazlabs/agentlanes` again. No code changes.

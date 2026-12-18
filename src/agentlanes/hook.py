@@ -13,6 +13,9 @@ another agent's region anyway (it cannot undo it; the event log names who did it
 
 `agentlanes hook codex` does the same for Codex PreToolUse on apply_patch (file paths are read from the patch).
 `agentlanes hook cursor` does the same for Cursor preToolUse (experimental; Cursor expects an explicit answer).
+`agentlanes hook antigravity` (alias `agy`) does the same for the Antigravity CLI: PreToolUse and PostToolUse on its
+`edit_file` and `write_file` tools, line by line like Claude Code. Its payload is translated first
+(`_from_antigravity`).
 
 Fail-open by default: if the hook itself cannot work (bad input, unreadable or corrupt state), the edit is allowed,
 because a coordination tool must not stop all work when it breaks. With $AGENTLANES_STRICT=1 those cases deny the
@@ -225,12 +228,37 @@ def targets_of(data):
     return list(dict.fromkeys(out))
 
 
-def decide(stdin):
-    """(reason_or_None, tool, event). Raises only in strict mode."""
+# Antigravity CLI (agy) file tools, as seen in real PreToolUse payloads of agy 1.6.0 (the hooks documentation does not
+# list them): edit_file {Path, Target, Replacement} and write_file {Path, Content[, Overwrite]}.
+ANTIGRAVITY_TOOLS = {'edit_file': 'Edit', 'write_file': 'Write'}
+
+
+def _from_antigravity(data):
+    """Rewrite an Antigravity hook payload (camelCase: toolCall{name,args}, hookEventName, conversationId) into the
+    Claude Code shape the rest of this module reads. A tool that is not a known file edit gets no file path, so the
+    hook has no opinion about it (a `read_file` of a claimed file must stay allowed)."""
+    tc = data.get('toolCall') if isinstance(data.get('toolCall'), dict) else {}
+    args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+    tool = ANTIGRAVITY_TOOLS.get(tc.get('name'))
+    ti = {}
+    if tool and isinstance(args.get('Path'), str):
+        ti['file_path'] = args['Path']
+        if tool == 'Edit':
+            ti['old_string'], ti['new_string'] = args.get('Target'), args.get('Replacement')
+        else:
+            ti['content'] = args.get('Content')
+    return {'tool_name': tool or tc.get('name'), 'tool_input': ti, 'hook_event_name': data.get('hookEventName'),
+            'cwd': data.get('cwd'), 'session_id': data.get('conversationId')}
+
+
+def decide(stdin, convert=None):
+    """(reason_or_None, tool, event). Raises only in strict mode. CONVERT maps another agent's payload to ours."""
     try:
         data = json.load(stdin)
         if not isinstance(data, dict):
             raise ValueError('hook input is not a JSON object')
+        if convert:
+            data = convert(data)
     except ValueError:
         if strict():
             raise
@@ -255,9 +283,9 @@ def decide(stdin):
         return None, tool, event
 
 
-def _run(stdin, emit_deny, emit_allow=None, emit_error=None, emit_post=None):
+def _run(stdin, emit_deny, emit_allow=None, emit_error=None, emit_post=None, convert=None):
     try:
-        reason, _, event = decide(stdin)
+        reason, _, event = decide(stdin, convert)
     except Exception as e:
         msg = STRICT_HINT % (core.ENV, core.NAME, core.ENV) + ' Error: %s: %s' % (type(e).__name__, e)
         (emit_error or emit_deny)(msg)
@@ -313,4 +341,24 @@ def cursor(stdin=None, out=None):
                 lambda: answer({'permission': 'allow'}))
 
 
-ADAPTERS = {'claude-code': claude_code, 'codex': codex, 'cursor': cursor}
+def antigravity(stdin=None, out=None):
+    """Antigravity CLI (agy) PreToolUse and PostToolUse. Its output is parsed strictly, so every call answers with one
+    JSON object: `{}` is "no opinion" (the normal permission flow goes on), a refusal is decision=deny with the reason.
+    After an edit that changed another agent's region, the tool result the model reads is replaced by the report."""
+    out = out or sys.stdout
+    said = []
+
+    def answer(obj):
+        said.append(obj)
+        json.dump(obj, out)
+        out.write('\n')
+    rc = _run(stdin or sys.stdin, lambda reason: answer({'decision': 'deny', 'reason': reason}),
+              emit_post=lambda reason: answer({'overwriteResult': 'The edit was applied. ' + reason}),
+              convert=_from_antigravity)
+    if not said:
+        answer({})
+    return rc
+
+
+ADAPTERS = {'claude-code': claude_code, 'codex': codex, 'cursor': cursor, 'antigravity': antigravity,
+            'agy': antigravity}

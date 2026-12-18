@@ -19,8 +19,8 @@ LINUX = (sys.platform.startswith('linux') and os.path.isdir('/proc/self')
 
 # Executable names of common coding-agent CLIs. Extend with AGENTLANES_AGENT_NAMES=name1,name2.
 KNOWN_AGENTS = {'claude', 'codex', 'cursor-agent', 'aider', 'gemini', 'opencode', 'goose', 'amp', 'crush', 'qwen',
-                'copilot', 'cline', 'kiro'}
-ALIASES = {'claude-code': 'claude', 'gemini-cli': 'gemini', 'qwen-code': 'qwen'}
+                'copilot', 'cline', 'kiro', 'agy'}
+ALIASES = {'claude-code': 'claude', 'antigravity': 'agy', 'gemini-cli': 'gemini', 'qwen-code': 'qwen'}
 INTERPRETERS = re.compile(r'^(node|nodejs|bun|deno|python[0-9.]*)$')
 
 

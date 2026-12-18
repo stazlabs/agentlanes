@@ -1,0 +1,28 @@
+{
+  "agentlanes": {
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentlanes hook antigravity",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agentlanes hook antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
