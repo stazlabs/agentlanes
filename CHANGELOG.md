@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-18)
 
 - New hook adapter for the Antigravity CLI: `agentlanes hook antigravity` (alias `agy`), `PreToolUse` and `PostToolUse`
   on its `edit_file` and `write_file` tools. Whole-file and region claims are checked line by line, as for Claude Code.
